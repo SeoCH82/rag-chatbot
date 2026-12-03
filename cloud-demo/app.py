@@ -52,8 +52,10 @@ def local_record_reply(url, key, question, gpa_context):
 
 def reply_without_record(question: str) -> str | None:
     field = requested_profile_field(question)
-    if field in {"전체 주소", "우편번호"}:
-        return "거주지와 우편번호는 비공개예요."
+    if field == "전체 주소":
+        return None
+    if field == "우편번호":
+        return "우편번호는 비공개예요."
     if is_sensitive_profile_field(field):
         return "이 항목은 공개 자료에서 열람할 수 없어요."
     if is_social_message(question):
