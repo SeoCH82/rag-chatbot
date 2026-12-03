@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
 from pathlib import Path
@@ -276,11 +277,13 @@ def context_explicitly_reports_missing(contexts: list[str]) -> bool:
     return any(marker in corpus for marker in markers)
 
 
+def _academic_search_key(value: str) -> str:
+    return re.sub(r"[^가-힣a-z0-9+#]+", "", unicodedata.normalize("NFKC", value).lower())
+
+
 def question_matches_course_document(question: str, document: str) -> bool:
     """Match a course name/alias in a fact document to the user's question."""
-    normalized_question = re.sub(
-        r"[^가-힣a-z0-9+#]+", "", unicodedata.normalize("NFKC", question).lower()
-    )
+    normalized_question = _academic_search_key(question)
     values: list[str] = []
     for line in document.splitlines():
         if line.startswith("- 과목명:"):
@@ -289,9 +292,7 @@ def question_matches_course_document(question: str, document: str) -> bool:
             values.extend(line.split(":", 1)[1].split(","))
 
     for value in values:
-        normalized_value = re.sub(
-            r"[^가-힣a-z0-9+#]+", "", unicodedata.normalize("NFKC", value).lower()
-        )
+        normalized_value = _academic_search_key(value)
         # Preserve Roman/numeric suffix boundaries: JAVA I is not JAVA II,
         # C++ I is not C++ II, and course 1 is not course 11.
         pattern = re.escape(normalized_value) + r"(?![a-z0-9+#])"
@@ -527,6 +528,240 @@ def focused_grade_summary_answer(question: str, documents: list[str]) -> str:
     if second_semester:
         parts.append(f"2학기는 {second_semester}입니다.")
     return " ".join(parts)
+
+
+GPA_METRICS = r"(?:평균학점|학점평균|평점평균|평균평점|평점|gpa)"
+GPA_QUESTION_END = (
+    r"(?:에대해(?:서)?|에관해(?:서)?|은|는|이|가|을|를)?"
+    r"(?:알려(?:줘요?|주세요|줄래)|보여(?:줘요?|주세요)|설명해(?:줘요?|주세요|줄래)"
+    r"|궁금해(?:요|서)?|뭐야|어떻게돼(?:요|나요)?|확인해(?:줘요?|주세요)"
+    r"|몇(?:점)?(?:이야|이에요|인가요|인지알려줘)?|얼마(?:야|예요|인가요)?)?"
+)
+CUMULATIVE_GPA_QUERY = re.compile(
+    rf"^(?:내가|내|제)?(?:지금까지|지금까지의|누적|전체|총)?{GPA_METRICS}{GPA_QUESTION_END}$"
+)
+
+
+SEMESTER_FACT_QUERY = re.compile(
+    r"^(?:내가|내|제)?(?P<year>\d{4})(?:학년도|년도|년)"
+    r"(?P<semester>[12])학기(?:에(?:는|내가)?|의|때)?"
+    r"(?P<metric>취득(?:한)?학점|이수(?:한)?학점|신청(?:한)?학점|학점|"
+    r"평점평균|평균평점|평균학점|학점평균|평점|gpa|백분위(?:점수)?)"
+    rf"{GPA_QUESTION_END.replace('몇(?:점)', '몇(?:학점|점)')}$"
+)
+
+
+def focused_semester_fact_answer(question: str, records_path: Path) -> str | None:
+    """Return a recorded semester metric or the cumulative grade-point average."""
+    normalized = re.sub(
+        r"몇학점(?:을)?(?:취득|이수)했(?:어|나요|습니까)$", "취득학점", _normalized(question)
+    )
+    match = SEMESTER_FACT_QUERY.fullmatch(normalized)
+    if match is None:
+        if CUMULATIVE_GPA_QUERY.fullmatch(normalized) is None:
+            return None
+        records = json.loads(records_path.read_text(encoding="utf-8-sig"))
+        gpa = records.get("cumulative", {}).get("gpa")
+        if gpa is None:
+            return "원본 자료에 누적 평점평균(GPA) 기록이 없어요."
+        return f"누적 평점평균(GPA)은 {str(gpa).removesuffix('.0')}점입니다."
+
+    year, semester, metric = match.group("year", "semester", "metric")
+    records = json.loads(records_path.read_text(encoding="utf-8-sig"))
+    record = next(
+        (term for term in records["semester_summaries"]
+         if str(term["academic_year"]) == year and str(term["semester"]) == semester),
+        {},
+    )
+    if metric.startswith("신청"):
+        field, label, unit = "applied_credits", "신청학점", "학점"
+    elif metric.startswith("백분위"):
+        field, label, unit = "percentile", "백분위 성적", "점"
+    elif metric in {"평점평균", "평균평점", "평균학점", "학점평균", "평점", "gpa"}:
+        field, label, unit = "gpa", "평점평균", "점"
+    else:
+        field, label, unit = "earned_credits", "취득학점", "학점"
+
+    term = f"{year}학년도 {semester}학기"
+    value = record.get(field)
+    if value is None:
+        return f"제공된 자료에 {term} {label} 기록이 없어요."
+    return f"{term} {label}은 {str(value).removesuffix('.0')}{unit}입니다."
+
+YEAR_GPA_QUERY = re.compile(
+    r"^(?:내가|내|제)?(?:(?P<grade>[1-4]학년)|(?P<year>20\d{2})(?:학년도|년도|년))"
+    r"(?:의|때)?(?:(?P<semester>[12]학기)(?:의|때|에)?)?(?:전체|연간)?"
+    rf"{GPA_METRICS}{GPA_QUESTION_END}$"
+)
+
+
+def academic_year_for_grade(grade: str, records_path: Path) -> int | None:
+    for summary in (records_path.parent / "academic_facts").glob("*_year_summary.md"):
+        facts = load_profile_facts(summary)
+        if facts.get("학년") == grade:
+            return int(facts["학년도"])
+    return None
+
+
+def focused_year_gpa_answer(question: str, records_path: Path) -> str | None:
+    """Resolve a named year or grade using the same eligible credits as the transcript."""
+    match = YEAR_GPA_QUERY.fullmatch(_normalized(question))
+    if match is None:
+        return None
+
+    grade, academic_year, semester = match.group("grade", "year", "semester")
+    year = academic_year_for_grade(grade, records_path) if grade else int(academic_year)
+    period = grade or f"{year}학년도"
+    if semester:
+        period += f" {semester}"
+    missing = f"원본 성적표에 {period} 평점평균(GPA) 기록이 없어요."
+    if year is None:
+        return missing
+
+    if semester:
+        answer = focused_semester_fact_answer(f"{year}학년도 {semester} 평점평균", records_path)
+        if answer is not None:
+            return answer.replace(f"{year}학년도", grade or f"{year}학년도", 1)
+        return missing
+
+    records = json.loads(records_path.read_text(encoding="utf-8-sig"))
+    courses = [
+        course for course in records["courses"]
+        if course["academic_year"] == year and course["counts_toward_gpa"]
+    ]
+    credits = sum(course["earned_credits"] for course in courses)
+    if credits <= 0:
+        return missing
+    points = sum(course["earned_credits"] * course["grade_point"] for course in courses)
+    return f"{period} 평점평균(GPA)은 {points / credits:.2f}점입니다."
+
+
+GPA_SCOPE_FOLLOW_UP = re.compile(
+    r"^(?:그러면|그럼|그리고)?"
+    r"(?P<period>(?:[1-4]학년|20\d{2}(?:학년도|년도|년))(?:[12]학기)?|[12]학기|누적|전체)"
+    r"(?:의경우)?(?:은|는|도)?(?:어때(?:요)?|알려(?:줘|주세요)|어떻게돼(?:요|나요)?)?$"
+)
+
+
+def is_gpa_question(question: str) -> bool:
+    text = _normalized(question)
+    return bool(CUMULATIVE_GPA_QUERY.fullmatch(text) or YEAR_GPA_QUERY.fullmatch(text))
+
+
+def resolve_gpa_follow_up(question: str, previous: str | None) -> str:
+    if not previous:
+        return question
+    follow_up = GPA_SCOPE_FOLLOW_UP.fullmatch(_normalized(question))
+    if follow_up is None:
+        return question
+    period = follow_up.group("period")
+    if period in {"1학기", "2학기"}:
+        last = YEAR_GPA_QUERY.fullmatch(_normalized(previous))
+        if last is None:
+            return question
+        grade, year = last.group("grade", "year")
+        period = (grade or f"{year}학년도") + period
+    return f"{period} 평균학점"
+
+
+CREDIT_YEAR = re.compile(r"(?<!\d)(20\d{2})(?:학년도|년도|년)")
+CREDIT_GRADE = re.compile(r"(?<!\d)([1-4])학년(?!도)")
+CREDIT_TERM = re.compile(r"(?<!\d)([12])학기")
+CREDIT_CATEGORY = re.compile(r"전공필수|전공선택|교양필수|교양선택|전공|교양")
+CREDIT_FILLERS = re.compile(
+    r"지금까지|현재까지|그동안|기록된|들었던|수강한|취득한|신청한|이수한|"
+    r"에대해서|에대해|에관해서|에관해|알려주세요|알려줘요|알려줘|알려줄래|보여주세요|보여줘|확인해줘|"
+    r"얼마인가요|얼마예요|얼마야|얼마|몇학점인지|몇학점|몇점이야|몇인가요|몇이야|몇|"
+    r"땄나요|땄어|받았어|받은|들었어|들었나요|했어|했나요|있는지|있어|되는지|돼|"
+    r"연간|전체|누적|총합|합계|모두|총|학점|취득|신청|이수|딴|과목|수강|"
+    r"에내가|내가|나는|나의|내|제|그리고|랑|하고|까지|에서|동안|때|"
+    r"인가요|이에요|이야|뭐야|궁금해|인지|은|는|이|가|을|를|에|의|과|와|도"
+)
+
+
+def focused_credit_answer(question: str, records_path: Path) -> str | None:
+    """Answer common credit totals from the private transcript's recorded fields."""
+    text = _academic_search_key(question)
+    if "학점" not in text or re.search(r"평점|평균|gpa|백분위|등급|성적|영어|번역|졸업|장학금", text):
+        return None
+
+    records = json.loads(records_path.read_text(encoding="utf-8-sig"))
+    course_aliases = []
+    for course in records["courses"]:
+        name = course["course_name"]
+        aliases = {name, name.replace("(II)", "2").replace("(I)", "1"), course["course_code"]}
+        for key in {_academic_search_key(alias) for alias in aliases}:
+            if key and re.search(re.escape(key) + r"(?![a-z0-9+#])", text):
+                course_aliases.append((key, course))
+
+    course_key = max((key for key, _ in course_aliases), key=len, default="")
+    remainder = text.replace(course_key, "", 1) if course_key else text
+    years = list(CREDIT_YEAR.finditer(remainder))
+    grades = list(CREDIT_GRADE.finditer(remainder))
+    terms = list(CREDIT_TERM.finditer(remainder))
+    categories = list(CREDIT_CATEGORY.finditer(remainder))
+    through = any(remainder[match.end():].startswith("까지") for match in (*years, *grades, *terms))
+    for pattern in (CREDIT_YEAR, CREDIT_GRADE, CREDIT_TERM, CREDIT_CATEGORY):
+        remainder = pattern.sub("", remainder)
+    if CREDIT_FILLERS.sub("", remainder):
+        return None
+    if any(len(matches) > 1 for matches in (years, grades, terms, categories)):
+        return None
+
+    year = int(years[0][1]) if years else None
+    grade = f"{grades[0][1]}학년" if grades else None
+    semester = int(terms[0][1]) if terms else None
+    category = categories[0][0] if categories else None
+    if grade:
+        mapped_year = academic_year_for_grade(grade, records_path)
+        if mapped_year is None:
+            return f"원본 자료에는 {grade} 학점 기록이 없어요."
+        if year is not None and year != mapped_year:
+            return f"원본 자료에서 {grade} 기록은 {mapped_year}학년도에 해당해요."
+        year = mapped_year
+    if semester and year is None and not course_key:
+        return f"{semester}학기의 학점을 확인하려면 학년도나 학년을 알려 주세요."
+
+    if course_key:
+        rows = [course for key, course in course_aliases if key == course_key]
+    elif category:
+        rows = [course for course in records["courses"] if course["category"].startswith(category)]
+    elif year is None:
+        rows = [records["cumulative"]]
+    else:
+        rows = records["semester_summaries"]
+
+    if year is not None or semester:
+        if through and year is not None:
+            rows = [row for row in rows
+                    if (row["academic_year"], row["semester"]) <= (year, semester or 2)]
+        else:
+            rows = [row for row in rows
+                    if (year is None or row["academic_year"] == year)
+                    and (semester is None or row["semester"] == semester)]
+
+    period = " ".join(part for part in (
+        grade or (f"{year}학년도" if year is not None else ""),
+        f"{semester}학기" if semester else "",
+    ) if part)
+    if through and period:
+        period += "까지 누적"
+    scope = " ".join(part for part in (period, category or "") if part)
+    if not rows:
+        return f"원본 자료에 {scope or '해당 과목의'} 학점 기록이 없어요."
+    if course_key:
+        if len(rows) != 1:
+            return "같은 과목이 여러 학기에 있어요. 확인할 학년이나 학기를 알려 주세요."
+        scope = " ".join(part for part in (scope, rows[0]["course_name"]) if part)
+
+    use_applied = "신청" in text
+    use_earned = not use_applied or bool(re.search(r"취득|이수|딴|땄|받은|받았", text))
+    answers = []
+    if use_applied:
+        answers.append(f"신청학점은 {sum(row['applied_credits'] for row in rows)}학점")
+    if use_earned:
+        answers.append(f"취득학점은 {sum(row['earned_credits'] for row in rows)}학점")
+    return f"{scope or '누적'} {', '.join(answers)}입니다."
 
 
 def focused_public_profile_context(documents: list[str]) -> str:

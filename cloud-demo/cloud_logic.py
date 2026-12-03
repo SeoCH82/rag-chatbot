@@ -145,6 +145,48 @@ def build_rag_chain(store, llm, profile_name: str):
     )
 
 
+def present_supported_reply(question: str, docs, store, draft: str) -> str:
+    evidence = []
+    for document in docs:
+        for line in document.page_content.splitlines():
+            if line.strip() and not line.lstrip().startswith("#"):
+                for statement in re.split(r"(?<=[.!?])\s+", line):
+                    evidence.append((statement, document.metadata.get("source_name", "")))
+    if not evidence:
+        return "제공된 자료에서 해당 내용을 확인할 수 없어요."
+    encoder = store.embedding_function
+    clean = " ".join(draft.split())
+    question_vector, answer_vector, *options = encoder.embed_documents(
+        [question, clean or question, *(sentence for sentence, _ in evidence)]
+    )
+
+    def similarity(first, second):
+        return sum(x * y for x, y in zip(first, second, strict=True))
+
+    best_index = max(range(len(options)), key=lambda i: similarity(question_vector, options[i]))
+    sentence, name = evidence[best_index]
+    if similarity(question_vector, options[best_index]) < 0.45:
+        return "제공된 자료에서 해당 내용을 확인할 수 없어요."
+
+    def technical_terms(text):
+        return set(re.findall(r"[A-Za-z][A-Za-z0-9_-]*|\d+(?:\.\d+)?", text.lower()))
+
+    candidate_ok = (
+        0 < len(clean) <= len(sentence) + 30
+        and "#" not in clean
+        and technical_terms(clean) == technical_terms(sentence)
+        and similarity(answer_vector, options[best_index]) >= 0.87
+    )
+    if not candidate_ok:
+        if sentence.endswith("한다."):
+            clean = sentence.removesuffix("한다.") + "해요."
+        elif sentence.endswith("보낸다."):
+            clean = sentence.removesuffix("보낸다.") + "보내요."
+        else:
+            clean = sentence
+    return clean + (f"\n\n근거 문서 · {name}" if name else "")
+
+
 def answer_question(question: str, previous_answer: str, store, llm) -> str:
     # A loader callable keeps greetings/translation independent of embedding
     # downloads and Cloud FAISS initialization.
@@ -172,4 +214,5 @@ def answer_question(question: str, previous_answer: str, store, llm) -> str:
               or is_capital_question(question) or is_model_info_question(question))
     if not scoped and not context_supports_question(question, [doc.page_content for doc in docs]):
         return "제공된 자료에서 해당 내용을 확인할 수 없습니다."
-    return build_rag_chain(store, llm, name).invoke(question)
+    draft = build_rag_chain(store, llm, name).invoke(question)
+    return present_supported_reply(question, docs, store, draft)

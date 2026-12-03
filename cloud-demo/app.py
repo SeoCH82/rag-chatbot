@@ -41,15 +41,15 @@ def load_store():
 
 
 def main():
-    st.set_page_config(page_title="개인 RAG 챗봇", page_icon="🔎")
-    st.title("🔎 개인 RAG 챗봇")
+    st.set_page_config(page_title="과제 RAG 챗봇", page_icon="🔎")
+    st.title("🔎 과제 RAG 챗봇")
     url, key = settings()
     if "messages" not in st.session_state:
         st.session_state.messages = []
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
-    question = st.chat_input("궁금한 내용을 질문하세요", max_chars=2000)
+    question = st.chat_input("이 챗봇은 문서를 어떻게 찾아서 답하나요?", max_chars=2000)
     if not question:
         return
     previous = next((m["content"] for m in reversed(st.session_state.messages)
