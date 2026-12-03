@@ -8,8 +8,18 @@ import httpx
 import streamlit as st
 from cloud_logic import answer_question, remote_model
 from prompt_budget import PromptBudgetError
+from response_guardrails import (
+    focused_profile_fact_answer,
+    is_english_translation_request,
+    is_profile_summary_question,
+    is_sensitive_profile_field,
+    is_social_message,
+    load_profile_facts,
+    requested_profile_field,
+)
 
 ROOT = Path(__file__).resolve().parent
+PUBLIC_PROFILE_PATH = ROOT / "public_profile.md"
 
 
 def settings():
@@ -40,6 +50,26 @@ def local_record_reply(url, key, question, gpa_context):
     return reply.get("answer"), reply.get("gpa_context")
 
 
+def reply_without_record(question: str) -> str | None:
+    field = requested_profile_field(question)
+    if field in {"전체 주소", "우편번호"}:
+        return "거주지와 우편번호는 비공개예요."
+    if is_sensitive_profile_field(field):
+        return "이 항목은 공개 자료에서 열람할 수 없어요."
+    if is_social_message(question):
+        if any(word in question for word in ("감사", "고마", "고맙")):
+            return "천만에요! 더 궁금한 점이 있으면 물어보세요."
+        return "안녕하세요! 무엇을 도와드릴까요?"
+    if is_english_translation_request(question):
+        return None
+    profile = load_profile_facts(PUBLIC_PROFILE_PATH)
+    if is_profile_summary_question(question, profile.get("이름", "")):
+        return profile.get("공개 소개")
+    if field in profile:
+        return focused_profile_fact_answer(question, [PUBLIC_PROFILE_PATH.read_text(encoding="utf-8")])
+    return None
+
+
 @st.cache_resource(show_spinner=False)
 def load_store():
     from langchain_community.vectorstores import FAISS
@@ -62,7 +92,7 @@ def main():
     for message in st.session_state.messages:
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
-    question = st.chat_input("이 챗봇은 문서를 어떻게 찾아서 답하나요?", max_chars=2000)
+    question = st.chat_input("궁금한 내용을 질문하세요", max_chars=2000)
     if not question:
         return
     previous = next((m["content"] for m in reversed(st.session_state.messages)
@@ -74,9 +104,11 @@ def main():
     with st.chat_message("assistant"):
         try:
             with st.spinner("답변을 생성하는 중입니다..."):
-                answer, resolved = local_record_reply(url, key, question, gpa_context)
-                if resolved:
-                    st.session_state.last_gpa_question = resolved
+                answer = reply_without_record(question)
+                if not answer and not is_english_translation_request(question):
+                    answer, resolved = local_record_reply(url, key, question, gpa_context)
+                    if resolved:
+                        st.session_state.last_gpa_question = resolved
                 if not answer:
                     answer = answer_question(question, previous, load_store, remote_model(url, key))
             st.markdown(answer)
