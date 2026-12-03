@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from urllib.parse import urlparse
 
+import httpx
 import streamlit as st
 from cloud_logic import answer_question, remote_model
 from prompt_budget import PromptBudgetError
@@ -25,6 +26,18 @@ def settings():
         st.error("홈페이지의 서버 연결 설정이 필요합니다. 관리자에게 문의해 주세요.")
         st.stop()
     return url, key
+
+
+def local_record_reply(url, key, question, gpa_context):
+    response = httpx.post(
+        url.rstrip("/") + "/llm/records",
+        headers={"Authorization": f"Bearer {key}", "ngrok-skip-browser-warning": "1"},
+        json={"question": question, "gpa_context": gpa_context},
+        timeout=12,
+    )
+    response.raise_for_status()
+    reply = response.json()
+    return reply.get("answer"), reply.get("gpa_context")
 
 
 @st.cache_resource(show_spinner=False)
@@ -54,13 +67,18 @@ def main():
         return
     previous = next((m["content"] for m in reversed(st.session_state.messages)
                      if m["role"] == "assistant"), "")
+    gpa_context = st.session_state.pop("last_gpa_question", None)
     st.session_state.messages.append({"role": "user", "content": question})
     with st.chat_message("user"):
         st.markdown(question)
     with st.chat_message("assistant"):
         try:
             with st.spinner("답변을 생성하는 중입니다..."):
-                answer = answer_question(question, previous, load_store, remote_model(url, key))
+                answer, resolved = local_record_reply(url, key, question, gpa_context)
+                if resolved:
+                    st.session_state.last_gpa_question = resolved
+                if not answer:
+                    answer = answer_question(question, previous, load_store, remote_model(url, key))
             st.markdown(answer)
         except PromptBudgetError as error:
             answer = str(error)
