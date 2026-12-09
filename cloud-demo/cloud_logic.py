@@ -5,6 +5,7 @@ Only the model inference runs on the desktop. Retrieval runs alongside Streamlit
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
@@ -187,7 +188,14 @@ def present_supported_reply(question: str, docs, store, draft: str) -> str:
     return clean + (f"\n\n근거 문서 · {name}" if name else "")
 
 
-def answer_question(question: str, previous_answer: str, store, llm) -> str:
+def answer_question(
+    question: str,
+    previous_answer: str,
+    store,
+    llm,
+    *,
+    on_chunk: Callable[[str], None] | None = None,
+) -> str:
     # A loader callable keeps greetings/translation independent of embedding
     # downloads and Cloud FAISS initialization.
     if is_sensitive_profile_field(requested_profile_field(question)):
@@ -214,5 +222,14 @@ def answer_question(question: str, previous_answer: str, store, llm) -> str:
               or is_capital_question(question) or is_model_info_question(question))
     if not scoped and not context_supports_question(question, [doc.page_content for doc in docs]):
         return "제공된 자료에서 해당 내용을 확인할 수 없습니다."
-    draft = build_rag_chain(store, llm, name).invoke(question)
+    chain = build_rag_chain(store, llm, name)
+    if on_chunk is None:
+        draft = chain.invoke(question)
+    else:
+        parts = []
+        for chunk in chain.stream(question):
+            if chunk:
+                parts.append(chunk)
+                on_chunk(chunk)
+        draft = "".join(parts)
     return present_supported_reply(question, docs, store, draft)
