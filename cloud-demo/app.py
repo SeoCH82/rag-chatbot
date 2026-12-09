@@ -152,6 +152,14 @@ def process_uploads():
         if names := st.session_state.get("uploaded_names"):
             st.caption("검색 중 · " + ", ".join(names))
 
+def prefer_uploaded_document(question: str) -> bool:
+    if "uploaded_store" not in st.session_state:
+        return False
+    owner = load_profile_facts(PUBLIC_PROFILE_PATH).get("이름", "")
+    asks_about_owner = bool(owner and owner in question) or question.lstrip().startswith(("내 ", "제 "))
+    return not asks_about_owner and requested_profile_field(question) in {"학교", "학과", "과정"}
+
+
 def main():
     st.set_page_config(page_title="과제 RAG 챗봇", page_icon="🔎")
     st.title("🔎 과제 RAG 챗봇")
@@ -181,8 +189,9 @@ def main():
 
         try:
             with st.spinner("답변을 생성하는 중입니다..."):
-                answer = reply_without_record(question)
-                if not answer and not is_english_translation_request(question):
+                use_uploaded_document = prefer_uploaded_document(question)
+                answer = None if use_uploaded_document else reply_without_record(question)
+                if not answer and not use_uploaded_document and not is_english_translation_request(question):
                     answer, resolved = local_record_reply(url, key, question, gpa_context)
                     if resolved:
                         st.session_state.last_gpa_question = resolved
