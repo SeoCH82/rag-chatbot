@@ -189,9 +189,10 @@ def main():
 
         try:
             with st.spinner("답변을 생성하는 중입니다..."):
-                use_uploaded_document = prefer_uploaded_document(question)
-                answer = None if use_uploaded_document else reply_without_record(question)
-                if not answer and not use_uploaded_document and not is_english_translation_request(question):
+                translating = is_english_translation_request(question)
+                use_uploaded_document = not translating and prefer_uploaded_document(question)
+                answer = None if translating or use_uploaded_document else reply_without_record(question)
+                if not answer and not translating and not use_uploaded_document:
                     answer, resolved = local_record_reply(url, key, question, gpa_context)
                     if resolved:
                         st.session_state.last_gpa_question = resolved
